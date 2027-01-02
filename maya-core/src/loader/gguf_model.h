@@ -20,6 +20,9 @@ namespace maya::loader {
 class gguf_source {
 public:
     static std::unique_ptr<gguf_source> open(const std::string &path);
+    // companion files whose tensors join the model (PLE table, --engram-table sidecars); their
+    // split numbering is ignored, they are matched by content
+    static std::unique_ptr<gguf_source> open(const std::string &path, const std::vector<std::string> &extras);
     static std::unique_ptr<gguf_source> from_opened(std::unique_ptr<q4::gguf_model_file> file,
                                                     const std::string &validated_prefix = std::string());
     static std::unique_ptr<gguf_source> open_verified(

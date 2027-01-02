@@ -183,6 +183,20 @@ void normalize_packed_mxfp8_extents(q4::gguf_model_file &file, const std::string
     }
 }
 
+// Some exports carry a 2-D weight as [out, in, 1, 1] or [1, 1, out, in]. Singleton axes add no
+// elements, so the byte layout already is the folded one; this only folds the shape so a 2-D
+// binding spec can see it. out is padded with 1s, exactly like a short GGUF shape.
+void fold_singleton_axes(const int64_t *ne, uint32_t n_dims, int64_t *out) {
+    int64_t folded[4] = {1, 1, 1, 1};
+    const uint32_t count = n_dims > 4u ? 4u : n_dims;
+    for (uint32_t d = 0; d < count; ++d) folded[d] = ne[d];
+    uint32_t first = 0;
+    uint32_t last = count;
+    while (last - first > 2u && folded[first] == 1) ++first;
+    while (last - first > 2u && folded[last - 1] == 1) --last;
+    for (uint32_t d = 0; d < 4; ++d) out[d] = first + d < count ? folded[first + d] : 1;
+}
+
 }  // namespace
 
 uint64_t gguf_source::packed_mxfp8_row_bytes(int64_t ne0) noexcept {
@@ -239,6 +253,20 @@ std::unique_ptr<gguf_source> gguf_source::from_opened(std::unique_ptr<q4::gguf_m
 
 std::unique_ptr<gguf_source> gguf_source::open(const std::string &path) {
     return from_opened(q4::gguf_model_file::open(path));
+}
+
+std::unique_ptr<gguf_source> gguf_source::open(const std::string &path, const std::vector<std::string> &extras) {
+    if (extras.empty()) {
+        return from_opened(q4::gguf_model_file::open(path));
+    }
+    std::vector<std::string> paths;
+    paths.push_back(path);
+    for (const std::string & extra : extras) {
+        if (!extra.empty()) {
+            paths.push_back(extra);
+        }
+    }
+    return from_opened(q4::gguf_model_file::open(paths));
 }
 
 std::unique_ptr<gguf_source> gguf_source::open_verified(
@@ -629,11 +657,17 @@ int role_binder::tensor_cb(void *context, uint32_t role, const char *name, const
         }
         want_n *= dims[i];
     }
-    bool ok = true;
-    for (size_t d = 0; d < 4; ++d) {
-        const int64_t want = d < rank ? dims[d] : 1;
-        ok = ok && t->ne[d] == want;
-    }
+    auto shape_matches = [&](const int64_t *ne) {
+        bool ok = true;
+        for (size_t d = 0; d < 4; ++d) {
+            const int64_t want = d < rank ? dims[d] : 1;
+            ok = ok && ne[d] == want;
+        }
+        return ok;
+    };
+    int64_t folded[4] = {1, 1, 1, 1};
+    fold_singleton_axes(t->ne, t->n_dims, folded);
+    const bool ok = shape_matches(t->ne) || shape_matches(folded);
     if (!ok && !(flat && t->nelements() == want_n)) {
         if (self.error_.empty()) {
             self.error_ = "tensor " + std::string(name) + " has shape " + t->shape_str() + ", expected " + expected;

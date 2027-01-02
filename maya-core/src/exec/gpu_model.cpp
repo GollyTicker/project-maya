@@ -28,6 +28,7 @@
 #include "ik2_gpustore_box.h"
 #include "include/maya/blocks.h"
 #include "include/maya/core_blocks.h"
+#include "include/maya/ds4_engram_meta.h"
 #include "include/maya/model_recipe.h"
 #include "include/maya/multi_gpu.h"
 #include "include/maya/ops.h"
@@ -1559,6 +1560,23 @@ struct LedgerTracker {
     }
 };
 
+// An R3 denial used to name only the request size, which left a wall unreadable after the fact: the numbers
+// that decided it live in the per-device ledger, so name them (MiB, to match the rest of the startup log).
+static std::string r3_ledger_context(const maya::exec::DeviceMemoryLedger &ledger, int dev,
+                                     uint64_t pending_bytes) {
+    const auto mib = [](uint64_t b) { return std::to_string(b >> 20); };
+    const maya::exec::DeviceMemoryLedgerEntry *e = ledger.find(dev);
+    if (e == nullptr) return ", dev " + std::to_string(dev) + " has no ledger entry";
+    return ", dev " + std::to_string(dev) + " role " + (e->role.empty() ? std::string("single") : e->role) +
+           ", allocated " + mib(e->allocated_bytes) + " MiB of " + mib(e->usable_bytes) +
+           " MiB usable (budget " + (e->budget_known ? "known" : "unknown") + "), planned " +
+           mib(e->planned_total_bytes) + " MiB (weights " + mib(e->planned_weights_bytes) + ", kv " +
+           mib(e->planned_kv_bytes) + ", state " + mib(e->planned_state_bytes) + ", scratch " +
+           mib(e->planned_scratch_bytes) + ", vision " + mib(e->planned_vision_bytes) + "), pending " +
+           mib(pending_bytes) + " MiB" + (e->oversubscribed ? ", oversubscribed" : "") +
+           (e->plan_overflow ? ", plan_overflow" : "");
+}
+
 class LedgerDevOpsProxy final : public q4_dev_ops {
 public:
     // P0-1: Strongly reference SharedDeviceLedgerOwner via std::shared_ptr (never weak, never dangling
@@ -2147,7 +2165,8 @@ public:
                 if (pend_ov || !own->ledger.can_allocate(ledger_dev, total_req)) {
                     ++own->guard_denials;
                     throw q4::error("gpu_model: R3 device memory budget exceeded (requested " +
-                                    std::to_string(req_b) + " bytes)");
+                                    std::to_string(req_b) + " bytes" +
+                                    r3_ledger_context(own->ledger, ledger_dev, own->pending_reserved) + ")");
                 }
             }
             own->pending_reserved = total_req;
@@ -2207,7 +2226,8 @@ public:
                     ++own->guard_denials;
                     // raw_guard stays active and releases p cleanly on throw!
                     throw q4::error("gpu_model: R3 device memory budget exceeded on commit (requested " +
-                                    std::to_string(req_b) + " bytes)");
+                                    std::to_string(req_b) + " bytes" +
+                                    r3_ledger_context(own->ledger, ledger_dev, own->pending_reserved) + ")");
                 }
                 add_own_live_bytes(req_b);
             }
@@ -29259,12 +29279,7 @@ struct gpu_model::impl {
         if (source.get_u32(p + "hyper_connection.count", u)) ds4_cfg_.hc_mult = u;
         if (source.get_u32(p + "hyper_connection.sinkhorn_iterations", u)) ds4_cfg_.hc_sinkhorn_iters = u;
         if (source.get_f32(p + "hyper_connection.epsilon", f)) ds4_cfg_.hc_eps = f;
-        if (source.get_u32(p + "engram.max_ngram_size", u)) ds4_cfg_.engram_max_ngram = u;
-        else if (source.get_u32(p + "ple.ngram_size", u)) ds4_cfg_.engram_max_ngram = u;
-        if (source.get_u32(p + "engram.head_count", u)) ds4_cfg_.engram_heads = u;
-        else if (source.get_u32(p + "ple.heads_per_ngram", u)) ds4_cfg_.engram_heads = u;
-        if (source.get_u32(p + "engram.head_dim", u)) ds4_cfg_.engram_head_dim = u;
-        else if (source.get_u32(p + "ple.head_dim", u)) ds4_cfg_.engram_head_dim = u;
+        maya::ds4::read_engram_metadata(source, p, ds4_cfg_);
         if (source.get_u32(p + "engram.pad_token_id", u)) ds4_cfg_.engram_pad_token_id = u;
         if (source.get_f32(p + "attention.layer_norm_rms_epsilon", f)) ds4_cfg_.rms_eps = f;
         if (source.get_f32(p + "rope.freq_base", f)) ds4_cfg_.rope_theta = f;
@@ -29289,8 +29304,6 @@ struct gpu_model::impl {
             }
         };
         read_u32_vec(p + "attention.compress_ratios", ds4_cfg_.compress_ratios);
-        read_u32_vec(p + "engram.layers", ds4_cfg_.engram_layers);
-        if (ds4_cfg_.engram_layers.empty()) read_u32_vec(p + "ple.layers", ds4_cfg_.engram_layers);
         read_u32_vec(p + "attention.kv_source_layers", ds4_cfg_.kv_source_layers);
         read_u32_vec(p + "attention.indexer.source_layers", ds4_cfg_.indexer_source_layers);
         ds4_read_i32_kv_gpu(source.file(), p + "engram.token_map", ds4_cfg_.engram_token_map);

@@ -231,6 +231,9 @@ struct verified_shard_set {
     bool                                reject_unexpected_files = true;
     trusted_release_provenance          trusted_release;
     std::vector<verified_shard_member>  members;
+    // Numbered split ordinals excused because Engram sidecar tables (--engram-table) supply the
+    // tensors their absent shard held. Set only by verify_local_model_files; read by open_verified_bundle.
+    uint32_t                            excused_engram_ordinals = 0;
     std::string                         error;
 
     bool is_approved_release() const noexcept { return ok && kind == proof_kind::approved_release; }
@@ -345,7 +348,8 @@ verified_shard_set verify_local_model_files(const std::string & primary_path,
                                             const std::string & revision = "local-verified",
                                             const std::string & drafter_path = std::string(),
                                             bool auto_pair_companions = true,
-                                            bool compute_hash = false);
+                                            bool compute_hash = false,
+                                            const std::vector<std::string> & engram_tables = std::vector<std::string>());
 
 // Builds and verifies a rooted handle-backed proof for a FITQ/EXL3 checkpoint file or
 // directory plus optional companions (PLE/MTP/mmproj/drafter) without symlink traversal.
@@ -357,7 +361,8 @@ verified_shard_set verify_local_container_files(const std::string & container_pa
                                                 const std::string & drafter_path = std::string(),
                                                 const std::string & model_id = std::string(),
                                                 const std::string & revision = "local-verified",
-                                                bool compute_hash = false);
+                                                bool compute_hash = false,
+                                                const std::vector<std::string> & engram_tables = std::vector<std::string>());
 
 // R4-P1-03: Separate accounting of digest input bytes (H3 verification + POSIX snapshot digest)
 // and POSIX snapshot copy bytes.

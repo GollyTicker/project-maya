@@ -23,6 +23,7 @@
 #include "include/maya/side_table.h"
 #include "../../models/ds4/src/tensor_map.h"
 #include "gpu/q4k_ds4.h"
+#include "q4_check.h"
 #include "q4_gguf.h"
 #include "q4_quant.h"
 #include "src/exec/cpu_model.h"
@@ -32,6 +33,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -920,6 +923,183 @@ void test_q4k_ds4_kernels_emu_and_ground_truth(const maya::loader::Registry & re
     }
 }
 
+// Real-file arm of the Engram sidecar work: MAYA_ENGRAM_MODEL names trunk shard 1 of a real DeepSeek-V4.1-Flash
+// split, MAYA_ENGRAM_TABLES the Engram table files separated by commas. Both unset means the files are not here,
+// which is a skip and not a failure.
+std::vector<std::string> split_csv(const std::string & all) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos <= all.size()) {
+        const size_t next = all.find(',', pos);
+        const std::string one = all.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
+        if (!one.empty()) out.push_back(one);
+        if (next == std::string::npos) break;
+        pos = next + 1;
+    }
+    return out;
+}
+
+std::string q6k_script_path() {
+    std::error_code ec;
+    const std::filesystem::path here = std::filesystem::weakly_canonical(
+        std::filesystem::path(__FILE__).parent_path() / "q6k_reference.py", ec);
+    if (std::filesystem::exists(here)) return here.string();
+    const std::filesystem::path cwd = std::filesystem::path("tests/maya-core/q6k_reference.py");
+    if (std::filesystem::exists(cwd)) return cwd.string();
+    throw std::runtime_error("w6 ds4 cpu test failed: q6k_reference.py is missing beside the test");
+}
+
+// One line of 256 decimals per requested byte offset, decoded by q6k_reference.py from the same file bytes.
+std::vector<std::vector<float>> q6k_reference_rows(const std::string & path, const std::vector<uint64_t> & offsets) {
+    std::string list;
+    for (size_t i = 0; i < offsets.size(); ++i) list += (i == 0 ? "" : ",") + std::to_string(offsets[i]);
+    const std::string cmd = "python3 '" + q6k_script_path() + "' '" + path + "' " + list + " 2>&1";
+    std::FILE * pipe = ::popen(cmd.c_str(), "r");
+    require(pipe != nullptr, "popen " + cmd);
+    std::vector<std::vector<float>> rows;
+    std::string first;
+    char line[16384];
+    while (std::fgets(line, static_cast<int>(sizeof line), pipe) != nullptr) {
+        if (first.empty()) first = line;
+        std::vector<float> values;
+        const char * s = line;
+        char * end = nullptr;
+        while (true) {
+            const double v = std::strtod(s, &end);
+            if (end == s) break;
+            values.push_back(static_cast<float>(v));
+            s = end;
+        }
+        if (!values.empty()) rows.push_back(values);
+    }
+    const int status = ::pclose(pipe);
+    require(status == 0, "q6k_reference.py exited nonzero: " + cmd);
+    require(rows.size() == offsets.size(), "q6k_reference.py printed " + std::to_string(rows.size()) +
+                                               " rows for " + std::to_string(offsets.size()) + ": " + first);
+    for (const std::vector<float> & v : rows) {
+        require(v.size() == 256, "q6k_reference.py printed " + std::to_string(v.size()) + " values: " + first);
+    }
+    return rows;
+}
+
+// Test 4 is the metadata the loader reads from the real files, test 6 the numbers behind those tensors: a
+// handful of rows decoded by q4::dequantize_row and by the Python reference must be the same weights.
+void check_real_engram_sidecars() {
+    const char * model_env = std::getenv("MAYA_ENGRAM_MODEL");
+    const char * tables_env = std::getenv("MAYA_ENGRAM_TABLES");
+    if (model_env == nullptr || tables_env == nullptr || !std::filesystem::exists(model_env)) {
+        std::cout << "skip real Engram sidecars (set MAYA_ENGRAM_MODEL and MAYA_ENGRAM_TABLES)\n";
+        return;
+    }
+    const std::vector<std::string> tables = split_csv(tables_env);
+    require(!tables.empty(), "Engram table paths in MAYA_ENGRAM_TABLES");
+    for (const std::string & one : tables) require(std::filesystem::exists(one), "Engram table on disk: " + one);
+
+    auto lv = std::make_shared<q4::check::verified_shard_set>(q4::check::verify_local_model_files(
+        model_env, {}, "", "", "", "", "local-verified", "", true, false, tables));
+    require(lv->ok, "verify the real trunk with its Engram tables: " + lv->error);
+    auto src = maya::loader::gguf_source::open_verified(lv);
+    require(src != nullptr, "open the verified real bundle");
+
+    const auto cfg = maya::ds4::parse_real_metadata(src->view());
+    require(cfg.engram_layers == std::vector<uint32_t>({1u, 14u}), "engram.layers falls back to ple.layers");
+    require(cfg.engram_embd_rows.size() == cfg.engram_layers.size(), "engram_embd_rows aligns with engram_layers");
+    const std::vector<int64_t> want_rows{384006168, 384016682};
+    require(cfg.engram_embd_rows == want_rows, "engram_embd_rows read from the Engram tables");
+    for (int64_t rows : cfg.engram_embd_rows) require(rows > 0, "engram_embd_rows is not zero");
+
+    // The runtime opens a hand-assembled model directory through open(), and open_verified() above never sees
+    // that path: the numbered part that held these two tables is absent, and the tables have to excuse it.
+    // Here the two paths must agree, so the same bundle must open and bind the same tensors both ways.
+    {
+        std::vector<std::string> paths{model_env};
+        paths.insert(paths.end(), tables.begin(), tables.end());
+        const std::unique_ptr<q4::gguf_model_file> opened = q4::gguf_model_file::open(paths);
+        require(opened != nullptr, "open() the trunk together with its Engram tables");
+        const auto has_note = [&opened](const char * needle) {
+            for (const std::string & n : opened->notes()) {
+                if (n.find(needle) != std::string::npos) return true;
+            }
+            return false;
+        };
+        require(has_note("which are given separately"),
+                "open() records that the absent numbered part is excused by the Engram tables");
+        for (size_t i = 0; i < cfg.engram_layers.size(); ++i) {
+            const std::string name = "blk." + std::to_string(cfg.engram_layers[i]) + ".engram_embd.weight";
+            const q4::gguf_tensor * t = opened->tensor(name);
+            require(t != nullptr, "open() binds the Engram table: " + name);
+            require(t->ne[0] == static_cast<int64_t>(cfg.engram_head_dim) && t->ne[1] == want_rows[i],
+                    "open() binds the Engram table with its own shape: " + name);
+            require(src->file().tensor(name) != nullptr, "open_verified() binds the same Engram table: " + name);
+        }
+        std::cout << "open() reports the tables as off-spec (Q6_K): " << (has_note("off-spec") ? "yes" : "no")
+                  << ", tables excused as files: " << (has_note("Engram table file ") ? "yes" : "no") << "\n";
+
+        // Fail closed: one table of two leaves a declared layer uncovered, so the absent part is demanded again.
+        bool refused = false;
+        std::string why;
+        try {
+            const std::unique_ptr<q4::gguf_model_file> half = q4::gguf_model_file::open({model_env, tables.front()});
+            (void)half;
+        } catch (const std::exception & e) {
+            refused = true;
+            why = e.what();
+        }
+        require(refused, "open() refuses a bundle whose Engram layers are only half covered");
+        std::cout << "open() with one table of " << tables.size() << " refused: " << why << "\n";
+    }
+
+    const q4::gguf_model_file & file = src->file();
+    double worst = 0.0;
+    size_t decoded_rows = 0;
+    for (size_t i = 0; i < cfg.engram_layers.size(); ++i) {
+        const std::string name = "blk." + std::to_string(cfg.engram_layers[i]) + ".engram_embd.weight";
+        const q4::gguf_tensor * t = file.tensor(name);
+        require(t != nullptr, "Engram table tensor is in the bundle: " + name);
+        require(t->n_dims == 2 && t->ne[0] == static_cast<int64_t>(cfg.engram_head_dim), "Engram table shape: " + name);
+        require(t->ne[1] == cfg.engram_embd_rows[i], "Engram table rows agree with the config: " + name);
+        if (t->type != q4::T_Q6_K) {
+            std::cout << "skip the Q6_K reference decode for " << name << " (tensor type " << t->type << ")\n";
+            continue;
+        }
+        const uint64_t stride = q4::row_bytes(t->type, t->ne[0]);
+        require(stride == 210, "Q6_K row bytes for a row of 256");
+        const std::string part = file.part_path(t->part);
+        std::vector<uint64_t> picked{0, 1, 12345, static_cast<uint64_t>(t->ne[1]) - 1};
+        std::sort(picked.begin(), picked.end());
+        picked.erase(std::unique(picked.begin(), picked.end()), picked.end());
+        std::vector<uint64_t> offsets;
+        for (uint64_t row : picked) offsets.push_back(t->file_offset + row * stride);
+        const std::vector<std::vector<float>> reference = q6k_reference_rows(part, offsets);
+        std::ifstream in(part, std::ios::binary);
+        require(in.good(), "open the Engram table file: " + part);
+        for (size_t k = 0; k < picked.size(); ++k) {
+            std::vector<uint8_t> block(static_cast<size_t>(stride));
+            in.seekg(static_cast<std::streamoff>(offsets[k]));
+            in.read(reinterpret_cast<char *>(block.data()), static_cast<std::streamsize>(stride));
+            require(in.gcount() == static_cast<std::streamsize>(stride), "read a Q6_K block of " + name);
+            require(std::memcmp(block.data(), t->data + picked[k] * stride, block.size()) == 0,
+                    "the mapped block is the file's own at file_offset: " + name);
+            std::vector<float> got(static_cast<size_t>(t->ne[0]));
+            q4::dequantize_row(t->type, block.data(), got.data(), t->ne[0]);
+            double row_worst = 0.0;
+            size_t nonzero = 0;
+            for (size_t v = 0; v < got.size(); ++v) {
+                const double diff = std::fabs(static_cast<double>(got[v]) - static_cast<double>(reference[k][v]));
+                require(diff <= 1e-5 + 1e-4 * std::fabs(reference[k][v]),
+                        "Q6_K decode differs from the reference in " + name + ", row " + std::to_string(picked[k]));
+                row_worst = std::max(row_worst, diff);
+                if (reference[k][v] != 0.0f) ++nonzero;
+            }
+            require(nonzero > 0, "the reference decodes non-zero weights in row " + std::to_string(picked[k]) +
+                                     " of " + name);
+            worst = std::max(worst, row_worst);
+            ++decoded_rows;
+        }
+    }
+    std::cout << "Q6_K reference decode: " << decoded_rows << " rows, max diff " << worst << "\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1003,6 +1183,7 @@ int main() {
 
         check_w6_hooks(dir);
         test_q4k_ds4_kernels_emu_and_ground_truth(reg, dir);
+        check_real_engram_sidecars();
 
         std::cout << "Wave W6 DeepSeek-V4.1-Flash CPU reference & EMU kernel checks passed\n";
         return 0;

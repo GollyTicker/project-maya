@@ -39,6 +39,8 @@ struct module_backend_options {
     size_t kv_warm_cache_bytes = 0;    // optional Warm Pinned-RAM LRU block cache cap for L4 spill
     bool indexer_quant = false;
     bool engram_ram = false;           // opt-in pinned Engram table RAM residency (--engram-ram / MAYA_ENGRAM_RAM=1)        // opt-in symmetric int8 + FP16-scale indexer keys (ds4/glm53)
+    std::vector<std::string> engram_tables;  // --engram-table sidecars (blk.<L>.engram_embd.weight files) joined at open;
+                                             // they may stand in for one absent numbered part of the trunk
     bool prefix_sharing = false;       // opt-in cross-slot PrefixBlockPool + Q4RF checkpoint sharing (Phase 3)
     uint32_t prefix_block_tokens = 16; // immutable prefix block size (16 default, 16/64 supported)
     std::string prefix_cold_dir;       // optional NVMe dir for cold prefix block L4 spill (refuses HDDs)

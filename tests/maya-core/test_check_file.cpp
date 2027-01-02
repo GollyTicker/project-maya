@@ -27,8 +27,10 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -140,6 +142,32 @@ struct stub {
             r->payload = o.b;
         }
     }
+    void set_str(const std::string & k, const std::string & v) {
+        bytes o;
+        o.str(v);
+        kv_rec * r = key(k);
+        if (r == nullptr) {
+            kv.push_back({k, 8, o.b});
+        } else {
+            r->type    = 8;
+            r->payload = o.b;
+        }
+    }
+    void set_u32_arr(const std::string & k, const std::vector<uint64_t> & v) {
+        bytes o;
+        o.put<uint32_t>(4);
+        o.put<uint64_t>(v.size());
+        for (uint64_t x : v) {
+            o.put<uint32_t>((uint32_t) x);
+        }
+        kv_rec * r = key(k);
+        if (r == nullptr) {
+            kv.push_back({k, 9, o.b});
+        } else {
+            r->type    = 9;
+            r->payload = o.b;
+        }
+    }
     void drop_key(const std::string & k) {
         for (size_t i = 0; i < kv.size(); ++i) {
             if (kv[i].key == k) {
@@ -158,7 +186,7 @@ struct stub {
     }
 
     // the header as make_header_stubs.py writes it: the offsets laid out again, padded to the alignment
-    std::string bytes_of(std::string * tinfo_out = nullptr) const {
+    std::string bytes_of(std::string * tinfo_out = nullptr, uint64_t * data_end = nullptr) const {
         uint64_t align = 32;
         for (const kv_rec & r : kv) {
             if (r.key == "general.alignment" && r.type == 4) {
@@ -195,6 +223,9 @@ struct stub {
         }
         if (tinfo_out) {
             *tinfo_out = ti.b;
+        }
+        if (data_end) {
+            *data_end = off;
         }
         o.b += ti.b;
         o.b.resize((o.b.size() + align - 1) / align * align, '\0');
@@ -709,6 +740,187 @@ void tiny_broken(const std::string & path, const std::string & T) {
 
 }  // namespace
 
+// --- the Engram sidecar tables: the missing-shard excuse, the gate, and the coverage error ------------------------
+
+namespace {  // internal to this TU: every host test shares one executable
+namespace en {
+
+const uint64_t kHead  = 256;  // embedding_length_per_layer_input, one full Q6_K block
+const uint64_t kRows  = 240;  // engram.vocab_size 10 * (ple.ngram_size 4 - 1) * ple.heads_per_ngram 8
+const char *   kName  = "blk.1.engram_embd.weight";
+const char *   kName2 = "blk.14.engram_embd.weight";
+
+void req(bool ok, const std::string & what) {
+    if (!ok) {
+        throw std::runtime_error("engram sidecars: " + what);
+    }
+}
+
+template <typename F> std::string throw_text(F f) {
+    try {
+        f();
+    } catch (const std::exception & e) {
+        return e.what();
+    }
+    return {};
+}
+
+// the stub header plus the zero-filled bytes its tensor infos promise, so the file is a complete GGUF
+std::string complete_of(const stub & s) {
+    uint64_t    end = 0;
+    std::string b   = s.bytes_of(nullptr, &end);
+    b.resize(b.size() + end, '\0');
+    return b;
+}
+
+stub model(const std::string & path, bool split) {
+    stub s;
+    s.path = path;
+    s.set_str("general.architecture", "qwen4exp");
+    s.set_str("tokenizer.ggml.pre", "qwen4");
+    s.set<uint32_t>("qwen4exp.block_count", 4, 2);
+    s.set<uint32_t>("qwen4exp.embedding_length", 4, 64);
+    s.set<uint32_t>("qwen4exp.embedding_length_per_layer_input", 4, (uint32_t) kHead);
+    s.set_u32_arr("qwen4exp.ple.layers", {1, 14});
+    s.set<uint32_t>("qwen4exp.ple.ngram_size", 4, 4);
+    s.set<uint32_t>("qwen4exp.ple.heads_per_ngram", 4, 8);
+    s.set<uint32_t>("qwen4exp.engram.vocab_size", 4, 10);
+    s.t.push_back({"token_embd.weight", {64, 32}, 0u});
+    s.t.push_back({"blk.0.attn_norm.weight", {64}, 0u});
+    if (split) {
+        s.set<uint16_t>("split.no", 2, 0);
+        s.set<uint16_t>("split.count", 2, 2);
+        s.set<uint32_t>("split.tensors.count", 4, 3);  // the two here plus the one the tables replace
+    }
+    return s;
+}
+
+stub table(const std::string & path, const std::string & tensor, uint64_t head, uint64_t rows,
+           uint32_t type = q4::T_Q6_K) {
+    stub s;
+    s.path = path;
+    s.set_str("general.architecture", "qwen4exp");
+    s.set<uint32_t>("qwen4exp.embedding_length_per_layer_input", 4, (uint32_t) head);
+    s.t.push_back({tensor, {head, rows}, type});
+    return s;
+}
+
+qc::verified_shard_set verify(const std::string & primary, const std::vector<std::string> & tables) {
+    return qc::verify_local_model_files(primary, {}, "", "", "", "", "local-verified", "", true, false, tables);
+}
+
+std::shared_ptr<qc::verified_shard_set> verified(const std::string & primary,
+                                                 const std::vector<std::string> & tables) {
+    return std::make_shared<qc::verified_shard_set>(verify(primary, tables));
+}
+
+}  // namespace en
+
+// 2: a shard the tables replace is only excused once every table is there. 3: each gate rejection carries its own
+// message. 5: a declared layer no table backs is an error, and a layer no table is given for stays absent.
+void check_engram_sidecars(const std::string & T) {
+    using namespace en;
+    const std::string pkg  = T + "en_pkg/";
+    const std::string tbl  = T + "en_tbl/";
+    const std::string part = pkg + "en-00001-of-00002.gguf";
+    const std::string lone = pkg + "en_lone.gguf";
+    const std::string ta   = tbl + "en-tables-1.gguf";
+    const std::string tb   = tbl + "en-tables-14.gguf";
+    write_file(part, complete_of(model("en-00001-of-00002.gguf", true)));
+    write_file(lone, complete_of(model("en_lone.gguf", false)));
+    write_file(ta, complete_of(table("en-tables-1.gguf", kName, kHead, kRows)));
+    write_file(tb, complete_of(table("en-tables-14.gguf", kName2, kHead, kRows)));
+
+    {  // 2. the split whose absent shard the tables stand in for
+        const qc::verified_shard_set none = verify(part, {});
+        req(!none.ok && none.error.find("shard") != std::string::npos,
+            "no tables: the missing shard is still an error: " + none.error);
+        const qc::verified_shard_set one = verify(part, {ta});
+        req(!one.ok && one.error.find("shard") != std::string::npos,
+            "one of two tables: still an error: " + one.error);
+        const std::shared_ptr<qc::verified_shard_set> both = verified(part, {ta, tb});
+        req(both->ok, "both tables: verify: " + both->error);
+        req(both->excused_engram_ordinals == 1u, "both tables: one ordinal excused");
+        auto opened = q4::gguf_model_file::open_verified(both, /*merge_ple=*/true);
+        req(opened != nullptr, "both tables: opened");
+        const q4::gguf_tensor * t1 = opened->tensor(kName);
+        const q4::gguf_tensor * t2 = opened->tensor(kName2);
+        req(t1 != nullptr && t2 != nullptr, "both tables: both Engram tensors resolve");
+        req(t1->nbytes > 0u && t2->nbytes > 0u, "both tables: the tables carry bytes");
+        size_t noted = 0;
+        for (const std::string & n : opened->notes()) {
+            if (n.find("Engram layer") != std::string::npos && n.find("Q6_K, off-spec") != std::string::npos) {
+                ++noted;
+            }
+        }
+        req(noted == 2u, "both tables: both shapes noted as off-spec Q6_K");
+    }
+
+    {  // 3. the rejections, each naming its own reason
+        struct reject {
+            std::vector<stub> tabs;
+            const char *      why;
+        };
+        // The header sniffer of --engram-table is stricter about tensor names than the gate is, so a name it
+        // does not read as blk.<L>.engram_embd.weight is refused before any table is opened.
+        const std::vector<reject> before = {
+            {{table("en-tables-1.gguf", "blk.01.engram_embd.weight", kHead, kRows), table("en-tables-14.gguf", kName2, kHead, kRows)},
+             "external Engram companion must contain only blk.<L>.engram_embd.weight tensors"},
+        };
+        for (const reject & c : before) {
+            write_file(ta, complete_of(c.tabs[0]));
+            write_file(tb, complete_of(c.tabs[1]));
+            const qc::verified_shard_set v = verify(lone, {ta, tb});
+            req(!v.ok && v.error.find(c.why) != std::string::npos,
+                std::string("name refused: ") + c.why + ": got: " + v.error);
+        }
+
+        const std::vector<reject> cases = {
+            {{table("en-tables-1.gguf", "blk.3.engram_embd.weight", kHead, kRows)},
+             "targets Engram layer 3, which the model does not declare"},
+            {{table("en-tables-1.gguf", kName, kHead + 256, kRows)}, "for the model's Engram head dim"},
+            {{table("en-tables-1.gguf", kName, kHead, kRows - 1)}, "for the model's Engram vocabulary"},
+            {{table("en-tables-1.gguf", kName, kHead, kRows), table("en-tables-14.gguf", kName, kHead, kRows)},
+             "Engram layer 1 is supplied twice"},
+        };
+        for (const reject & c : cases) {
+            std::vector<std::string> given;
+            for (size_t i = 0; i < c.tabs.size(); ++i) {
+                const std::string & p = i == 0 ? ta : tb;
+                write_file(p, complete_of(c.tabs[i]));
+                given.push_back(p);
+            }
+            const std::shared_ptr<qc::verified_shard_set> v = verified(lone, given);
+            req(v->ok, std::string("gate rejection ") + c.why + ": verify: " + v->error);
+            const std::string msg =
+                throw_text([&] { q4::gguf_model_file::open_verified(v, /*merge_ple=*/true); });
+            req(msg.find(c.why) != std::string::npos, std::string("gate rejection ") + c.why + ": got: " + msg);
+        }
+    }
+
+    {  // 5. nothing is zero-filled in place of a table
+        write_file(ta, complete_of(table("en-tables-1.gguf", kName, kHead, kRows)));
+        write_file(tb, complete_of(table("en-tables-14.gguf", kName2, kHead, kRows)));
+        const std::shared_ptr<qc::verified_shard_set> bare = verified(lone, {});
+        req(bare->ok, "no tables on a whole-file model: verify: " + bare->error);
+        auto untouched = q4::gguf_model_file::open_verified(bare, /*merge_ple=*/true);
+        req(untouched != nullptr && untouched->tensor(kName) == nullptr,
+            "no tables: the model keeps its own tensor set");
+        const std::shared_ptr<qc::verified_shard_set> half = verified(lone, {ta});
+        req(half->ok, "one table on a whole-file model: verify: " + half->error);
+        const std::string msg = throw_text([&] { q4::gguf_model_file::open_verified(half, /*merge_ple=*/true); });
+        req(msg.find("Engram layer 14") != std::string::npos && msg.find("covered by neither") != std::string::npos,
+            "one table: layer 14 has no backing tensor: " + msg);
+        const std::shared_ptr<qc::verified_shard_set> both = verified(lone, {ta, tb});
+        req(both->ok, "both tables on a whole-file model: verify: " + both->error);
+        auto filled = q4::gguf_model_file::open_verified(both, /*merge_ple=*/true);
+        req(filled != nullptr && filled->tensor(kName) != nullptr && filled->tensor(kName2) != nullptr,
+            "both tables on a whole-file model: both Engram tensors resolve");
+    }
+}
+
+}  // namespace
+
 int main(int argc, char ** argv) {
     if (argc > 1) {
         std::vector<std::string> args{"--check-file"};
@@ -1174,6 +1386,13 @@ int main(int argc, char ** argv) {
             CHECK(!v5.ok);
         }
         std::printf("test_check_file: ds4 vision.json companion checks passed\n");
+    }
+
+    try {
+        check_engram_sidecars(T);
+    } catch (const std::exception & e) {
+        ++g_fail;
+        std::fprintf(stderr, "FAIL engram sidecars: %s\n", e.what());
     }
 
     std::error_code ec;

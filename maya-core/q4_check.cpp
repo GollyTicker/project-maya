@@ -6216,7 +6216,16 @@ struct gguf_header_companion_info {
     uint32_t              ple_weight_ndims = 0;
     uint64_t              ple_weight_ne0   = 0;
     uint64_t              ple_weight_ne1   = 0;
+    std::vector<uint64_t> ple_layers;
+    std::vector<uint64_t> engram_layers;
+    std::vector<uint64_t> engram_embd_layers;
+    uint64_t              engram_embd_hits = 0;
 };
+
+bool header_is_engram_tables_only(const gguf_header_companion_info & info) {
+    return info.is_gguf && info.complete && info.tensor_count > 0u &&
+           info.engram_embd_hits == info.tensor_count;
+}
 
 // N-P1-01: Unified structured MTP projection validator keeping tensor role, block index,
 // and projection dimensions together for BOTH embedded-presence detection and sibling matching!
@@ -6556,12 +6565,13 @@ bool sniff_gguf_header_from_handle(intptr_t native_h, uint64_t fsize, gguf_heade
             }
             continue;
         }
-        const bool is_ple_dim = ends_with(key, ".embedding_length_per_layer_input");
+        const bool is_ple_dim  = ends_with(key, ".embedding_length_per_layer_input");
         const bool is_ple_mult = ends_with(key, ".ple.layer_multipliers");
         const bool is_ple_offs = ends_with(key, ".ple.head_offsets");
         const bool is_ple_vsz  = ends_with(key, ".ple.head_vocab_sizes");
-        if (ends_with(key, ".ple.layers") || ends_with(key, ".engram.layers") ||
-            is_ple_offs || is_ple_dim) {
+        const bool is_ple_lyrs = ends_with(key, ".ple.layers");
+        const bool is_eng_lyrs = ends_with(key, ".engram.layers");
+        if (is_ple_lyrs || is_eng_lyrs || is_ple_offs || is_ple_dim) {
             out.declares_ple = true;
         }
         int64_t ival = 0;
@@ -6574,6 +6584,8 @@ bool sniff_gguf_header_from_handle(intptr_t native_h, uint64_t fsize, gguf_heade
         std::vector<uint64_t> * arr_dst = is_ple_mult ? &out.ple_multipliers
                                         : is_ple_offs ? &out.ple_head_offsets
                                         : is_ple_vsz  ? &out.ple_head_vocab_sizes
+                                        : is_ple_lyrs ? &out.ple_layers
+                                        : is_eng_lyrs ? &out.engram_layers
                                                       : nullptr;
         if (!skip_val(vt, (is_nextn || is_ple_dim || is_blks || is_embd || is_sp_no || is_sp_cnt || is_sp_tc) ? &ival : nullptr, arr_dst)) {
             return mark_inconclusive("truncated GGUF metadata value for key '" + key + "'");
@@ -6674,6 +6686,22 @@ bool sniff_gguf_header_from_handle(intptr_t native_h, uint64_t fsize, gguf_heade
                         out.mtp_tensors.push_back({mtp_tensor_entry::role_t::other, true, blk_i, nd, d0, d1});
                     }
                 }
+            } else if (dot2 != std::string::npos && dot2 > 4u &&
+                       tname.compare(dot2, 19u, ".engram_embd.weight") == 0) {
+                const std::string eidx_str = tname.substr(4u, dot2 - 4u);
+                bool eidx_canonical = !eidx_str.empty() && eidx_str.size() <= 6u &&
+                                      (eidx_str.size() == 1u || eidx_str[0] != '0');
+                for (char ch : eidx_str) {
+                    if (!std::isdigit(static_cast<unsigned char>(ch))) {
+                        eidx_canonical = false;
+                        break;
+                    }
+                }
+                if (eidx_canonical) {
+                    out.engram_embd_layers.push_back(
+                        static_cast<uint64_t>(std::strtoull(eidx_str.c_str(), nullptr, 10)));
+                    ++out.engram_embd_hits;
+                }
             }
         } else if (tname == "mtp.eh_proj.weight") {
             out.mtp_tensors.push_back({mtp_tensor_entry::role_t::eh_proj, false, 0u, nd, d0, d1});
@@ -6724,6 +6752,49 @@ bool sniff_gguf_companion_info_rooted(const verified_os_handle & root_handle,
     ::close(kfd);
     return ok;
 #endif
+}
+
+// Header sniff for an absolute path that lives OUTSIDE the verified root (candidate Engram
+// sidecar). Evidence-only helper; pinning re-verifies rooted when the file becomes a member.
+bool sniff_gguf_companion_info_external(const std::filesystem::path & abs_p,
+                                        gguf_header_companion_info & out) {
+    const std::filesystem::path ext_dir = abs_p.parent_path();
+    const std::filesystem::path leaf_p  = abs_p.filename();
+    if (ext_dir.empty() || leaf_p.empty()) {
+        out = gguf_header_companion_info{};
+        out.inconclusive = true;
+        out.error = "external candidate path lacks parent directory or filename";
+        return false;
+    }
+    std::string norm_leaf, nerr;
+    if (!normalize_relative_path(path_u8(leaf_p), norm_leaf, &nerr) || norm_leaf.find('/') != std::string::npos) {
+        out = gguf_header_companion_info{};
+        out.inconclusive = true;
+        out.error = "invalid external candidate filename: " + path_u8(leaf_p);
+        return false;
+    }
+    file_identity dir_id;
+    std::string err;
+#if defined(_WIN32)
+    const HANDLE raw = open_rooted_dir_win(ext_dir, dir_id, err);
+    if (raw == INVALID_HANDLE_VALUE) {
+        out = gguf_header_companion_info{};
+        out.inconclusive = true;
+        out.error = err;
+        return false;
+    }
+    const std::shared_ptr<verified_os_handle> dh = verified_os_handle_factory::wrap(reinterpret_cast<intptr_t>(raw));
+#else
+    const int raw = open_rooted_dir_posix(ext_dir, dir_id, err);
+    if (raw < 0) {
+        out = gguf_header_companion_info{};
+        out.inconclusive = true;
+        out.error = err;
+        return false;
+    }
+    const std::shared_ptr<verified_os_handle> dh = verified_os_handle_factory::wrap(static_cast<intptr_t>(raw));
+#endif
+    return sniff_gguf_companion_info_rooted(*dh, ext_dir, norm_leaf, out);
 }
 
 // R4-P1-04: Probe ONE optional known filename relative to a pinned root handle without
@@ -6825,7 +6896,8 @@ bool is_explicit_external_drafter_role(const std::string & role) {
 }
 
 bool is_explicit_external_companion_role(const std::string & role) {
-    return is_explicit_external_drafter_role(role) || role == "mmproj" || role == "ple";
+    return is_explicit_external_drafter_role(role) || role == "mmproj" || role == "ple" ||
+           role == "engram";
 }
 
 bool has_parent_traversal_or_control(const std::string & raw_p, std::string & err_out) {
@@ -7074,6 +7146,28 @@ bool validate_external_companion_format(const verified_shard_member & vm, std::s
         }
         return true;
     }
+    if (vm.role == "engram") {
+        std::string merr;
+        if (!verified_member_has_gguf_magic(vm, merr)) {
+            err_out = merr.empty()
+                          ? ("external Engram companion lacks valid GGUF header: " + vm.external_leaf)
+                          : ("external Engram companion header check failed: " + merr);
+            return false;
+        }
+        gguf_header_companion_info ginfo;
+        if (!sniff_gguf_header_from_handle(vm.handle->native_handle(), vm.size, ginfo) ||
+            !ginfo.is_gguf || !ginfo.complete) {
+            err_out = "external Engram companion is not a complete valid GGUF file: " + vm.external_leaf +
+                      (ginfo.error.empty() ? "" : (": " + ginfo.error));
+            return false;
+        }
+        if (!header_is_engram_tables_only(ginfo)) {
+            err_out = "external Engram companion must contain only blk.<L>.engram_embd.weight tensors: " +
+                      vm.external_leaf;
+            return false;
+        }
+        return true;
+    }
     if (vm.role == "drafter" || vm.role == "drafter_aux") {
         if (ends_with(low_leaf, ".json")) {
             std::string body, rerr;
@@ -7225,7 +7319,8 @@ verified_shard_set verify_local_model_files(const std::string & primary_path,
                                             const std::string & revision,
                                             const std::string & drafter_path,
                                             bool auto_pair_companions,
-                                            bool compute_hash) {
+                                            bool compute_hash,
+                                            const std::vector<std::string> & engram_tables) {
     verified_shard_set res;
     res.model_id                = model_id;
     res.approved_revision       = revision.empty() ? "local-verified" : revision;
@@ -7495,6 +7590,48 @@ verified_shard_set verify_local_model_files(const std::string & primary_path,
                 }
             }
 
+            // --engram-table excuse: an absent numbered shard may be filled by explicit Engram
+            // sidecars. Content test, never a name test: every supplied table must hold ONLY
+            // blk.<L>.engram_embd.weight tensors, the tables together must supply EXACTLY the
+            // Engram layers the model declares (<arch>.engram.layers, else <arch>.ple.layers),
+            // and no present backbone shard may already hold one of those declared tensors.
+            auto engram_sidecar_excuses_missing_ordinal = [&]() -> bool {
+                gguf_header_companion_info p0_hdr;
+                if (!sniff_gguf_companion_info_rooted(*res.root_handle, root_dir, p0.rel, p0_hdr) ||
+                    !p0_hdr.is_gguf || !p0_hdr.complete) {
+                    return false;
+                }
+                std::vector<uint64_t> declared = p0_hdr.engram_layers;
+                if (declared.empty()) {
+                    declared = p0_hdr.ple_layers;
+                }
+                if (declared.empty()) {
+                    return false;
+                }
+                const std::set<uint64_t> declared_set(declared.begin(), declared.end());
+                for (const auto & vm : res.members) {
+                    if (vm.role != "model" || !vm.handle || !vm.handle->valid()) continue;
+                    gguf_header_companion_info mh;
+                    if (!sniff_gguf_header_from_handle(vm.handle->native_handle(), vm.size, mh)) continue;
+                    for (const uint64_t have : mh.engram_embd_layers) {
+                        if (declared_set.count(have) != 0u) return false;
+                    }
+                }
+                std::set<uint64_t> supplied;
+                for (const auto & table : engram_tables) {
+                    std::error_code tec;
+                    const std::filesystem::path abs_t = std::filesystem::absolute(std::filesystem::u8path(table), tec);
+                    if (tec || abs_t.empty()) return false;
+                    gguf_header_companion_info th;
+                    if (!sniff_gguf_companion_info_external(abs_t, th) || !header_is_engram_tables_only(th)) {
+                        return false;
+                    }
+                    for (const uint64_t layer : th.engram_embd_layers) {
+                        supplied.insert(layer);
+                    }
+                }
+                return supplied == declared_set;
+            };
             for (uint32_t i = 2u; i <= cnt0; ++i) {
                 if (covered_model_ordinals.count(i)) continue;
                 const std::string same_stem = base_prefix + strf("-%05u-of-%05u", i, cnt0) + ext;
@@ -7578,6 +7715,10 @@ verified_shard_set verify_local_model_files(const std::string & primary_path,
                             res.error = strf("ambiguous sibling engram split shard candidates for part %u of %u in '%s'",
                                              i, cnt0, prim_subdir.empty() ? "." : prim_subdir.c_str());
                             return res;
+                        } else if (!engram_tables.empty() && res.excused_engram_ordinals == 0u &&
+                                   engram_sidecar_excuses_missing_ordinal()) {
+                            ++res.excused_engram_ordinals;
+                            continue;
                         } else {
                             // Fall back to expected same-stem path so handle-open reports exact missing file.
                             chosen = same_stem;
@@ -7667,6 +7808,9 @@ verified_shard_set verify_local_model_files(const std::string & primary_path,
     }
 
     if (!add_file_path(ple_path, "ple")) return res;
+    for (const auto & table : engram_tables) {
+        if (!add_file_path(table, "engram")) return res;
+    }
     if (!add_file_path(mtp_path, "mtp")) return res;
     if (!add_file_path(eff_mmproj_path, "mmproj")) return res;
     if (!add_file_path(drafter_path, "drafter")) return res;
@@ -8088,12 +8232,17 @@ verified_shard_set verify_local_container_files(const std::string & container_pa
                                                 const std::string & drafter_path,
                                                 const std::string & model_id,
                                                 const std::string & revision,
-                                                bool compute_hash) {
+                                                bool compute_hash,
+                                                const std::vector<std::string> & engram_tables) {
     verified_shard_set res;
     res.model_id                = model_id;
     res.approved_revision       = revision.empty() ? "local-verified" : revision;
     res.reject_unexpected_files = false;
 
+    if (!engram_tables.empty()) {
+        res.error = "--engram-table excuses an absent numbered GGUF shard; FITQ/EXL3 containers have none";
+        return res;
+    }
     if (container_path.empty()) {
         res.error = "empty container model path";
         return res;
@@ -8840,7 +8989,8 @@ const cli_opt_spec * find_cli_opt(const std::string & tok) {
         {"--kv-warm-cache-mib", 1, cli_opt_owner::main_only, cli_mode_model_exec},
         {"--quant", 1, cli_opt_owner::main_only, cli_mode_model_exec},
         {"--vision", 1, cli_opt_owner::main_only, cli_mode_model_exec},
-        {"--engram-table", 1, cli_opt_owner::main_only, cli_mode_model_exec},
+        {"--engram-table", 1, cli_opt_owner::main_only,
+         cli_mode_inspect | cli_mode_plan | cli_mode_model_exec},
         {"--mtp-mode", 1, cli_opt_owner::main_only, cli_mode_model_exec},
         {"--config", 1, cli_opt_owner::main_only, cli_mode_model_exec},
     };

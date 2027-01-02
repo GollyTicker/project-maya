@@ -2380,14 +2380,16 @@ bool validate_binary_header_file(const std::string &path,
 inspect_result inspect_model(const std::string &path,
                              const std::string &ple_path,
                              const std::vector<std::string> &available_backends,
-                             const std::string &modules_dir) {
+                             const std::string &modules_dir,
+                             const std::vector<std::string> &engram_tables) {
     const std::string resolved = resolve_model_input_path(path);
     std::string fp, dp, ed;
     if (q4::fitq_resolve_path(resolved, fp, dp) || q4::exl3_safetensors_resolve_dir(resolved, ed)) {
         // P1-01: Verify FITQ/EXL3 container via H3 rooted handle-backed container proof and open
         // EXCLUSIVELY from its pinned OS handles (zero pathname reopen!).
         auto cset = std::make_shared<q4::check::verified_shard_set>(
-            q4::check::verify_local_container_files(resolved, ple_path, "", "", "", "", "local-inspect"));
+            q4::check::verify_local_container_files(resolved, ple_path, "", "", "", "", "local-inspect", false,
+                                                    engram_tables));
         if (!cset->ok) {
             throw std::runtime_error(resolved + ": " + cset->error);
         }
@@ -2398,7 +2400,8 @@ inspect_result inspect_model(const std::string &path,
     // and open_verified_bundle (already_just_verified=true) so live inspect hashes ONCE and consumes
     // pinned verified handles with zero double hashing!
     auto vset = std::make_shared<q4::check::verified_shard_set>(
-        q4::check::verify_local_model_files(resolved, {}, ple_path, "", "", "", "local-inspect"));
+        q4::check::verify_local_model_files(resolved, {}, ple_path, "", "", "", "local-inspect", "", true, false,
+                                            engram_tables));
     if (!vset->ok) {
         throw std::runtime_error(resolved + ": " + vset->error);
     }
