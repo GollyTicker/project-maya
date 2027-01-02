@@ -30056,6 +30056,24 @@ struct gpu_model::impl {
                                     static_cast<uint32_t>(eg_li), cols, ds4_cfg_.engram_offsets,
                                     ds4_cfg_.engram_primes);
                                 ple_base_offset = part_row_off * static_cast<uint64_t>(rb);
+                            } else {
+                                // Layer-local blk.N.engram_embd.weight: head_offsets are global across
+                                // Engram layers while the table spans a single layer's partition. Rebase
+                                // this layer's offsets onto its own rows, else every Engram layer past the
+                                // first indexes past ne[1] and the staging guard silently drops the lookup.
+                                const size_t off_base = static_cast<size_t>(eg_li) * static_cast<size_t>(cols);
+                                if (ds4_cfg_.engram_offsets.size() >= off_base + static_cast<size_t>(cols)) {
+                                    int64_t layer_min = std::numeric_limits<int64_t>::max();
+                                    for (uint32_t c = 0u; c < cols; ++c) {
+                                        const int64_t o = ds4_cfg_.engram_offsets[off_base + c];
+                                        if (o < layer_min) layer_min = o;
+                                    }
+                                    if (layer_min > 0) {
+                                        for (uint32_t c = 0u; c < cols; ++c) {
+                                            ds4_cfg_.engram_offsets[off_base + c] -= layer_min;
+                                        }
+                                    }
+                                }
                             }
                             if (is_mxfp8) {
                                 ds4_eg_readers_[static_cast<size_t>(eg_li)] =

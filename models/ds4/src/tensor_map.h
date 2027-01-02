@@ -480,14 +480,25 @@ inline real_config parse_real_metadata(const maya_gguf_view & g) {
                 throw std::runtime_error(
                     "deepseek41: incomplete Engram embedding tables (some Engram layers lack blk.N.engram_embd.weight)");
             }
+            cfg.engram_offsets_global = false;  // blk.N tables are indexed per layer, not in one global space
             if (has_hash_meta) {
                 if (eg_mult.size() != n_eg * cfg.engram_max_ngram || eg_offs.size() != n_eg * cols ||
                     eg_primes.size() != n_eg * cols) {
                     throw std::runtime_error("deepseek41: incomplete Engram hash metadata for layer-local tables");
                 }
+                // Layer-local blk.N.engram_embd.weight tables hold exactly one layer's partition of
+                // the global head_offsets space (checkpoint rows = span of that layer's windows), so
+                // bound the REBASED offset: off - min_off(this layer). Un-rebased, every Engram layer
+                // past the first reads past its own table.
                 for (size_t li = 0; li < n_eg; ++li) {
+                    uint64_t layer_base = UINT64_MAX;
                     for (size_t c = 0; c < cols; ++c) {
                         const uint64_t off_u = eg_offs[li * cols + c];
+                        if (off_u < layer_base) layer_base = off_u;
+                    }
+                    if (layer_base == UINT64_MAX) layer_base = 0;
+                    for (size_t c = 0; c < cols; ++c) {
+                        const uint64_t off_u = eg_offs[li * cols + c] - layer_base;
                         const uint64_t pr_u = eg_primes[li * cols + c];
                         if (pr_u == 0 || off_u > static_cast<uint64_t>(cfg.engram_embd_rows[li]) ||
                             pr_u > static_cast<uint64_t>(cfg.engram_embd_rows[li]) - off_u) {

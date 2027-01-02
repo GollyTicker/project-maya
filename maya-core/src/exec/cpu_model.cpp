@@ -9010,6 +9010,19 @@ void cpu_model::impl::init_ds4_real() {
                     const gguf_tensor * eemb_t = role(ds4_cfg_.engram_layers[li], ds4_engram_embd);
                     ds4_cfg_.engram_part_rows[li] = eemb_t->ne[1];
                     ds4_cfg_.engram_base_offsets[li] = 0;
+                    // blk.N.engram_embd.weight tables hold one Engram layer's partition of the global
+                    // head_offsets space; rebase this layer's offsets onto its own rows so the runtime
+                    // index (row_base + rolling % prime + offset) stays inside ne[1].
+                    int64_t layer_base = std::numeric_limits<int64_t>::max();
+                    for (size_t c = 0; c < cols; ++c) {
+                        const int64_t off = ds4_cfg_.engram_offsets[li * cols + c];
+                        if (off < layer_base) layer_base = off;
+                    }
+                    if (layer_base == std::numeric_limits<int64_t>::max() || layer_base < 0) layer_base = 0;
+                    if (layer_base > 0) {
+                        for (size_t c = 0; c < cols; ++c) ds4_cfg_.engram_offsets[li * cols + c] -= layer_base;
+                        ds4_cfg_.engram_offsets_global = false;
+                    }
                     for (size_t c = 0; c < cols; ++c) {
                         const int64_t off = ds4_cfg_.engram_offsets[li * cols + c];
                         const int64_t pr = ds4_cfg_.engram_primes[li * cols + c];
