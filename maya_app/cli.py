@@ -1539,7 +1539,10 @@ def validate_assembled_engine_args(
     # Revalidate --ple and --engram-table family and conflict constraints matching maya-core/q4_main.cpp:2688-2707 (P1-12).
     if final_ple and effective_canon and effective_canon != "qwen4moe":
         raise ValueError(f"--ple companion is only supported for model 'qwen4moe' (not {effective_canon!r})")
-    if final_engram_table and effective_canon and effective_canon != "qwen4moe":
+    # maya-core accepts --engram-table for ds4 split GGUFs: q4_main.cpp:3084 joins the paths at open and
+    # lets one stand in for an absent numbered part, which is how the UD-IQ2_XXS trunk loads Maya-XS tables
+    # (EDR window #64 loaded ds4 + two sidecars on TP=4 with this pair).
+    if final_engram_table and effective_canon and effective_canon not in ("qwen4moe", "ds4"):
         raise ValueError(
             f"--engram-table external override is not supported natively for model {effective_canon!r}"
         )
@@ -1737,12 +1740,16 @@ def build_engine_command(
     if engram_opt_str:
         # P1-12: NEVER map engram_table to Qwen4-only --ple for non-Qwen4 models (q4_main.cpp:2688-2707 rejects it),
         # and never silently discard one when both ple and engram_table are specified with different paths on qwen4moe!
-        if opt_model_canon != "qwen4moe":
+        if opt_model_canon == "ds4":
+            # ds4 keeps its own spelling: maya-core joins --engram-table paths at open (q4_main.cpp:3084)
+            # and rejects the Qwen4-only --ple; window #64 loaded these two tables on TP=4 that way.
+            cmd.extend(["--engram-table", engram_opt_str])
+        elif opt_model_canon != "qwen4moe":
             raise ValueError(
                 f"explicit external Engram override is not supported natively for model "
                 f"{opt_model_canon or 'non-qwen4moe'!r} (--ple is only supported for 'qwen4moe')"
             )
-        if ple_opt_str:
+        elif ple_opt_str:
             if not _same_companion_path(ple_opt_str, engram_opt_str):
                 raise ValueError(
                     "conflicting 'ple' and 'engram_table' settings on 'qwen4moe' cannot both be applied"

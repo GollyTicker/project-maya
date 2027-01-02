@@ -9476,7 +9476,11 @@ class MayaHTTPServer(ThreadingHTTPServer):
         if requested_model is not None and str(requested_model).strip():
             req_m = str(requested_model).strip()
             active_m = snap[4]
-            if req_m != active_m and req_m.lower() not in ("default", active_m.lower()):
+            # MAYA_SERVE_MODEL_ID names an HTTP alias for clients pinned to another served name:
+            # engine identity stays the family id (registry.IN_SCOPE_MODEL_IDS), the socket answers
+            # to the alias too. A bench script that posts a fixed "model" is the reason it exists.
+            alias_m = os.environ.get("MAYA_SERVE_MODEL_ID", "").strip()
+            if req_m != active_m and req_m.lower() not in ("default", active_m.lower(), alias_m.lower()):
                 raise BadRequestError(
                     f"requested model {req_m!r} does not match active loaded model {active_m!r}"
                 )
