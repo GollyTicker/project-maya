@@ -128,11 +128,12 @@ uint32_t read_opt_u32(const maya::loader::gguf_source &src, const char *suffix) 
 }
 
 loaded_bundle open_and_bind(const std::string &model_path,
-                            const maya::loader::Registry *registry_override = nullptr) {
+                            const maya::loader::Registry *registry_override = nullptr,
+                            const std::vector<std::string> &engram_tables = {}) {
     const std::string resolved = resolve_model_input_path(model_path);
     loaded_bundle out;
     try {
-        out.source = maya::loader::gguf_source::open(resolved);
+        out.source = maya::loader::gguf_source::open(resolved, engram_tables);
     } catch (const std::exception &e) {
         throw q4::error(e.what());
     }
@@ -4601,7 +4602,7 @@ void module_preload_weights(q4::backend &be) {
 
 std::unique_ptr<q4::backend> make_module_backend(const module_backend_options &opt,
                                                  loaded_module_info *info_out) {
-    loaded_bundle b = open_and_bind(opt.model_path, opt.test_registry);
+    loaded_bundle b = open_and_bind(opt.model_path, opt.test_registry, opt.engram_tables);
     auto be = std::make_unique<plugin_backend>(std::move(b), opt);
     if (info_out) *info_out = be->module_info();
     return be;

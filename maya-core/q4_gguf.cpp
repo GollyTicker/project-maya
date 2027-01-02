@@ -9,6 +9,8 @@
 #include "q4_check.h"
 #include "q4_exl3_load.h"
 #include "q4_fitq.h"
+#include "gpu/q4a_mm.h"
+#include "include/maya/ds4_engram_meta.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -18,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <sstream>
 
 #ifdef _WIN32
@@ -1221,6 +1224,140 @@ void check_verified_ple_companion_against_primary(const gguf_model_file & primar
     }
 }
 
+// --engram-table sidecar gate: N files, each holding ONLY blk.<L>.engram_embd.weight tensors,
+// together covering exactly the Engram layers the model declares (engram.layers else ple.layers).
+struct verified_engram_gate_state {
+    std::set<uint64_t>   supplied_layers;
+    std::vector<uint32_t> declared_layers;
+    std::vector<std::string> notes;
+    uint32_t             head_dim = 0;
+    uint64_t             rows_required = 0;
+    bool                 geometry_ready = false;
+};
+
+class gguf_file_meta_reader {
+public:
+    explicit gguf_file_meta_reader(const gguf_model_file & f) : f_(f) {}
+    bool get_u32(const std::string & key, uint32_t & out) const { return f_.get(key, out); }
+    bool get_array(const std::string & key, std::vector<uint64_t> & out) const {
+        return f_.get_arr_strict(key, out);
+    }
+
+private:
+    const gguf_model_file & f_;
+};
+
+inline bool engram_table_type_supported(uint32_t type) {
+    switch (type) {
+#define MAYA_ENGRAM_TABLE_TYPE(T) case q4::T_##T: return true;
+        Q4_WTYPES(MAYA_ENGRAM_TABLE_TYPE)
+#undef MAYA_ENGRAM_TABLE_TYPE
+        default:
+            return type == 43u || type == 67u;
+    }
+}
+
+bool parse_engram_embd_tensor_name(const std::string & name, uint64_t & layer_out) {
+    static const std::string pre = "blk.";
+    static const std::string suf = ".engram_embd.weight";
+    if (name.size() <= pre.size() + suf.size() || name.compare(0, pre.size(), pre) != 0 ||
+        name.compare(name.size() - suf.size(), suf.size(), suf) != 0) {
+        return false;
+    }
+    const std::string idx = name.substr(pre.size(), name.size() - pre.size() - suf.size());
+    if (idx.empty() || idx.size() > 10u || (idx.size() > 1u && idx[0] == '0')) {
+        return false;
+    }
+    uint64_t v = 0;
+    for (char c : idx) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        v = v * 10u + static_cast<uint64_t>(c - '0');
+    }
+    layer_out = v;
+    return true;
+}
+
+void check_verified_engram_companion_against_primary(const gguf_model_file & primary,
+                                                     const parsed_file & pf,
+                                                     verified_engram_gate_state & state) {
+    if (pf.tensors.empty()) {
+        throw error(pf.path + ": the Engram table file holds no tensors");
+    }
+    std::string primary_arch;
+    if (!primary.get("general.architecture", primary_arch) || primary_arch.empty()) {
+        throw error(primary.path() + ": missing general.architecture while verifying Engram companion");
+    }
+    const std::string a = primary_arch + ".";
+    if (const gguf_kv * karch = pf.kv("general.architecture")) {
+        if (karch->type != gv::str || karch->s != primary_arch) {
+            throw error(pf.path + ": the Engram table file is for architecture \"" +
+                        (karch->type == gv::str ? karch->s : std::string("<non-string>")) +
+                        "\", the model is \"" + primary_arch + "\"");
+        }
+    }
+    if (!state.geometry_ready) {
+        struct engram_geometry_cfg {
+            uint32_t             engram_max_ngram = 0;
+            uint32_t             engram_heads = 0;
+            uint32_t             engram_head_dim = 0;
+            std::vector<uint32_t> engram_layers;
+        };
+        engram_geometry_cfg cfg;
+        maya::ds4::read_engram_metadata(gguf_file_meta_reader(primary), a, cfg);
+        if (cfg.engram_layers.empty()) {
+            throw error(pf.path + ": the model declares no Engram layers (no " + a + "engram.layers / " + a +
+                        "ple.layers), so it takes no Engram table file");
+        }
+        state.declared_layers = cfg.engram_layers;
+        state.head_dim = cfg.engram_head_dim;
+        uint32_t vocab = 0;
+        if (primary.get(a + "engram.vocab_size", vocab) && vocab > 0u &&
+            cfg.engram_max_ngram > 1u && cfg.engram_heads > 0u) {
+            state.rows_required = static_cast<uint64_t>(vocab) * (cfg.engram_max_ngram - 1u) * cfg.engram_heads;
+        }
+        state.geometry_ready = true;
+    }
+    for (const gguf_tensor & t : pf.tensors) {
+        uint64_t layer = 0;
+        if (!parse_engram_embd_tensor_name(t.name, layer)) {
+            throw error(pf.path + ": " + t.name + " is not a blk.<L>.engram_embd.weight Engram table tensor");
+        }
+        bool declared = false;
+        for (const uint32_t dl : state.declared_layers) {
+            if (static_cast<uint64_t>(dl) == layer) {
+                declared = true;
+                break;
+            }
+        }
+        if (!declared) {
+            throw error(pf.path + ": " + t.name + " targets Engram layer " + std::to_string(layer) +
+                        ", which the model does not declare");
+        }
+        if (!state.supplied_layers.insert(layer).second) {
+            throw error(pf.path + ": Engram layer " + std::to_string(layer) + " is supplied twice (" + t.name + ")");
+        }
+        if (t.n_dims != 2 || t.ne[0] != static_cast<int64_t>(state.head_dim)) {
+            throw error(pf.path + ": " + t.name + " has shape " + t.shape_str() +
+                        fmt(", expected [%" PRId64 ", rows] for the model's Engram head dim",
+                            static_cast<int64_t>(state.head_dim)));
+        }
+        if (!engram_table_type_supported(t.type)) {
+            throw error(pf.path + ": " + t.name + " has tensor type " + std::to_string(t.type) +
+                        " without a decoder in the dispatch");
+        }
+        if (state.rows_required > 0u && t.ne[1] < static_cast<int64_t>(state.rows_required)) {
+            throw error(pf.path + ": " + t.name + " has shape " + t.shape_str() +
+                        fmt(", expected [%" PRId64 ", >= %" PRId64 "] for the model's Engram vocabulary",
+                            static_cast<int64_t>(state.head_dim), static_cast<int64_t>(state.rows_required)));
+        }
+        state.notes.push_back(pf.path + ": Engram layer " + std::to_string(layer) + " table " + t.shape_str() +
+                              ", type " + std::to_string(t.type) +
+                              (t.type == 14u ? " (Q6_K, off-spec vs manifest-canonical MXFP8)" : ""));
+    }
+}
+
 }  // namespace
 
 std::unique_ptr<gguf_model_file> gguf_model_file::open_verified(
@@ -1251,14 +1388,17 @@ gguf_model_file::verified_open_bundle gguf_model_file::open_verified_bundle(
 
     std::vector<const check::verified_shard_member *> model_members;
     std::vector<const check::verified_shard_member *> ple_members;
+    std::vector<const check::verified_shard_member *> engram_members;
     std::vector<const check::verified_shard_member *> mtp_members;
     std::vector<const check::verified_shard_member *> mmproj_members;
     std::vector<const check::verified_shard_member *> drafter_members;
     for (const auto & mem : verified->members) {
         if (mem.role == "model") {
             model_members.push_back(&mem);
-        } else if (mem.role == "ple" || mem.role == "engram") {
+        } else if (mem.role == "ple") {
             ple_members.push_back(&mem);
+        } else if (mem.role == "engram") {
+            engram_members.push_back(&mem);
         } else if (mem.role == "mtp") {
             mtp_members.push_back(&mem);
         } else if (mem.role == "mmproj") {
@@ -1271,7 +1411,7 @@ gguf_model_file::verified_open_bundle gguf_model_file::open_verified_bundle(
         throw error("verified shard set contains no primary 'model' members");
     }
     if (ple_members.size() > 1u) {
-        throw error("verified shard set contains multiple 'ple'/'engram' companions");
+        throw error("verified shard set contains multiple 'ple' companions");
     }
     if (mtp_members.size() > 1u) {
         throw error("verified shard set contains multiple 'mtp' companions");
@@ -1424,6 +1564,28 @@ gguf_model_file::verified_open_bundle gguf_model_file::open_verified_bundle(
                 bundle.ple_label = cm->display_path(verified->verified_root);
             }
         }
+        if (!engram_members.empty()) {
+            verified_engram_gate_state gate;
+            for (const check::verified_shard_member * cm : engram_members) {
+                auto engram_file = wrap_single_member(*cm);
+                parsed_file pf;
+                pf.path = engram_file->path();
+                for (const auto & kv : engram_file->kvs()) pf.kvs.push_back(kv);
+                for (const auto & t : engram_file->tensors()) pf.tensors.push_back(t);
+                check_verified_engram_companion_against_primary(target_model, pf, gate);
+                target_model.merge_verified_companion(std::move(engram_file), /*allow_override=*/true);
+            }
+            for (const uint32_t layer : gate.declared_layers) {
+                const std::string tname = "blk." + std::to_string(layer) + ".engram_embd.weight";
+                if (!target_model.tensor(tname)) {
+                    throw error(target_model.path() + ": Engram layer " + std::to_string(layer) +
+                                " (" + tname + ") is covered by neither the model shards nor the Engram table files");
+                }
+            }
+            for (const std::string & note : gate.notes) {
+                target_model.notes_.push_back(note);
+            }
+        }
         if (!mtp_members.empty()) {
             const check::verified_shard_member * cm = mtp_members[0];
             bundle.mtp       = wrap_single_member(*cm);
@@ -1492,9 +1654,11 @@ gguf_model_file::verified_open_bundle gguf_model_file::open_verified_bundle(
         if (!kno || kno->type != gv::u16 || kno->u != 0u) {
             throw error(m.path_ + ": verified split model part 1 must declare split.no == 0 (u16)");
         }
-        if (model_members.size() != static_cast<size_t>(n_split)) {
-            throw error(m.path_ + fmt(": verified split model declares %u parts but verified set holds %zu",
-                                      n_split, model_members.size()));
+        const uint32_t excused = verified->excused_engram_ordinals;
+        if (model_members.size() + excused != static_cast<size_t>(n_split)) {
+            throw error(m.path_ + fmt(": verified split model declares %u parts but verified set holds %zu"
+                                      " (%u Engram shard ordinal(s) excused by --engram-table)",
+                                      n_split, model_members.size(), excused));
         }
         // N-P1-02: Require valid strict-integer (non-boolean!) split.tensors.count on part 0 AND every part!
         const gguf_kv * kd0 = m.kv("split.tensors.count");
@@ -1531,8 +1695,20 @@ gguf_model_file::verified_open_bundle gguf_model_file::open_verified_bundle(
     m.n_backbone_files_ = n_backbone_files;
 
     // N-P1-02: Verify EXACT backbone tensor equality BEFORE merging ANY companions!
+    // With an excused Engram shard ordinal the backbone may fall short of split.tensors.count;
+    // the Engram sidecar merge must close the gap (checked AFTER populate_companions).
+    const bool additive_engram_merge = (verified->excused_engram_ordinals > 0u);
+    if (additive_engram_merge && engram_members.empty()) {
+        throw error(m.path_ + ": Engram shard ordinal(s) excused for --engram-table but the verified set holds no 'engram' companion");
+    }
     if (is_split) {
-        if (m.tensors_.size() != expected_t) {
+        if (additive_engram_merge) {
+            if (m.tensors_.size() > expected_t) {
+                throw error(m.path_ + fmt(": verified split model backbone holds %zu tensors, more than split.tensors.count %" PRIu64
+                                          " even with Engram shard ordinal(s) excused",
+                                          m.tensors_.size(), expected_t));
+            }
+        } else if (m.tensors_.size() != expected_t) {
             throw error(m.path_ + fmt(": verified split model backbone holds %zu tensors, expected exact split.tensors.count %" PRIu64,
                                       m.tensors_.size(), expected_t));
         }
@@ -1540,6 +1716,10 @@ gguf_model_file::verified_open_bundle gguf_model_file::open_verified_bundle(
 
     verified_open_bundle bundle;
     populate_companions(bundle, m);
+    if (is_split && additive_engram_merge && m.tensors_.size() < expected_t) {
+        throw error(m.path_ + fmt(": Engram sidecar merge leaves %zu tensors, short of split.tensors.count %" PRIu64,
+                                  m.tensors_.size(), expected_t));
+    }
     bundle.model = std::move(f);
     return bundle;
 }
@@ -1692,10 +1872,43 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::vector<std::st
     // the extra files first: a PLE table among them allows a numbered part to be missing
     std::vector<parsed_file> extra_files;
     bool                     ple_given = false;
+    // An Engram table file is a companion by content, not by name: every tensor it holds is a
+    // blk.<L>.engram_embd.weight. The gate below is the one --engram-table already uses on the
+    // verified path (open_verified_bundle), so both loader paths share one predicate. When the
+    // supplied tables cover exactly the Engram layers the model declares, the numbered part that
+    // held those tables may be absent, which is the role the PLE table plays above.
+    verified_engram_gate_state engram_state;
+    std::vector<char>          extra_is_engram;
     for (size_t i = n_backbone; i < list.size(); ++i) {
         extra_files.push_back(parse_file(list[i]));
-        ple_given = ple_given || extra_files.back().is_ple_only();
+        parsed_file & pf = extra_files.back();
+        ple_given        = ple_given || pf.is_ple_only();
+        const bool engram_only =
+            !pf.tensors.empty() &&
+            std::all_of(pf.tensors.begin(), pf.tensors.end(), [](const gguf_tensor & t) {
+                uint64_t layer = 0;
+                return parse_engram_embd_tensor_name(t.name, layer);
+            });
+        if (engram_only) {
+            check_verified_engram_companion_against_primary(m, pf, engram_state);
+        }
+        extra_is_engram.push_back(engram_only ? 1 : 0);
     }
+    for (const std::string & note : engram_state.notes) {
+        m.notes_.push_back(note);
+    }
+    std::set<uint64_t> engram_declared;
+    for (const uint32_t dl : engram_state.declared_layers) {
+        engram_declared.insert(static_cast<uint64_t>(dl));
+    }
+    bool engram_given = false;
+    for (const char e : extra_is_engram) {
+        engram_given = engram_given || e != 0;
+    }
+    // excused only when the sidecars are exactly what the model declares: a layer covered by
+    // neither side leaves the absent part unexplained, and the fail-closed path stays fail-closed
+    const bool engram_excused = engram_given && engram_state.geometry_ready && !engram_state.supplied_layers.empty() &&
+                                engram_state.supplied_layers == engram_declared;
 
     // a part that cannot be opened may only stand for the table if no part that was read holds it
     auto holds_table = [](const parsed_file & pf) {
@@ -1706,7 +1919,23 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::vector<std::st
         }
         return false;
     };
-    bool                     backbone_has_table = m.tensor_index_.count(k_ple_table_tensor) > 0;
+    auto holds_engram_table = [&engram_declared](const parsed_file & pf) {
+        for (const gguf_tensor & t : pf.tensors) {
+            uint64_t layer = 0;
+            if (parse_engram_embd_tensor_name(t.name, layer) && engram_declared.count(layer) > 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+    bool                     backbone_has_table  = m.tensor_index_.count(k_ple_table_tensor) > 0;
+    bool                     backbone_has_engram = false;
+    for (const uint64_t dl : engram_declared) {
+        if (m.tensor_index_.count("blk." + std::to_string(dl) + ".engram_embd.weight") > 0) {
+            backbone_has_engram = true;
+            break;
+        }
+    }
     std::vector<std::string> missing;
     size_t                   n_skipped          = 0;
     size_t                   n_backbone_files   = 1;
@@ -1717,6 +1946,13 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::vector<std::st
             if (ple_given && !can_open(p)) {
                 m.notes_.push_back("part " + p + " cannot be opened: taken to have held only the PLE table, which is "
                                    "given separately");
+                missing.push_back(p);
+                ++n_skipped;
+                continue;
+            }
+            if (engram_excused && !can_open(p)) {
+                m.notes_.push_back("part " + p + " cannot be opened: taken to have held only the Engram tables, "
+                                   "which are given separately");
                 missing.push_back(p);
                 ++n_skipped;
                 continue;
@@ -1738,14 +1974,15 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::vector<std::st
                 continue;
             }
             backbone_has_table = backbone_has_table || holds_table(pf);
+            backbone_has_engram = backbone_has_engram || holds_engram_table(pf);
             n_backbone_tensors += pf.tensors.size();
             add(pf, false, n_backbone_files);
             n_backbone_files = m.parts_.size();
         } else {
             parsed_file & pf  = extra_files[i - n_backbone];
             const bool    ple = pf.is_ple_only();
-            m.notes_.push_back(std::string(ple ? "PLE table file " : "extra file ") + p +
-                               (pf.has_split_keys() ? " (its split numbering is ignored)" : ""));
+            m.notes_.push_back(std::string(ple ? "PLE table file " : extra_is_engram[i - n_backbone] ? "Engram table file " : "extra file ") +
+                               p + (pf.has_split_keys() ? " (its split numbering is ignored)" : ""));
             add(pf, ple, n_backbone_files);
         }
     }
@@ -1756,6 +1993,12 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::vector<std::st
         parse_file(missing[0]);  // throws "cannot open <part>: ..."
         throw error("cannot open " + missing[0]);
     }
+    if (!missing.empty() && backbone_has_engram) {
+        // a part that was read already holds a declared Engram table, so the absent part stood for
+        // something else and the sidecars do not explain its absence
+        parse_file(missing[0]);  // throws "cannot open <part>: ..."
+        throw error("cannot open " + missing[0]);
+    }
     if (n_skipped > 0) {
         // the separate table can stand in for one tensor of the numbered set only
         const gguf_kv * kd = m.kv("split.tensors.count");
@@ -1763,7 +2006,18 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::vector<std::st
             throw error(fname + ": a split model without split.tensors.count cannot be checked for a skipped part");
         }
         const uint64_t declared = int_as<uint64_t>(*kd, "split.tensors.count");
-        if (n_skipped != 1 || n_backbone_tensors + 1 != declared) {
+        if (engram_excused) {
+            // the sidecars stand in for one missing part: what they supply must cover the shortfall the
+            // numbered parts report, one part only, and a shortfall larger than that is a real shard
+            if (n_skipped != 1 || n_backbone_tensors + engram_state.supplied_layers.size() < declared) {
+                throw error(fmt("incomplete model: %zu part(s) of %s skipped, %" PRIu64 " of its %" PRIu64
+                                " tensors found in the other parts, %" PRIu64
+                                " Engram table tensor(s) given separately (only one part may be missing, and it "
+                                "may hold nothing but the Engram tables)",
+                                n_skipped, fname.c_str(), n_backbone_tensors, declared,
+                                static_cast<uint64_t>(engram_state.supplied_layers.size())));
+            }
+        } else if (n_skipped != 1 || n_backbone_tensors + 1 != declared) {
             throw error(fmt("incomplete model: %zu part(s) of %s skipped, %" PRIu64 " of its %" PRIu64
                             " tensors found in the other parts (only one part may be missing, and it may hold "
                             "nothing but the PLE table)",

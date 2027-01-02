@@ -133,7 +133,8 @@ ProductionIdentityResult verify_production_model_identity(const q4::gguf_model_f
 inspect_result inspect_model(const std::string &path,
                              const std::string &ple_path = "",
                              const std::vector<std::string> &available_backends = {"cpu"},
-                             const std::string &modules_dir = "");
+                             const std::string &modules_dir = "",
+                             const std::vector<std::string> &engram_tables = {});
 
 // Inspects directly from an H3-verified rooted shard set using its pinned open OS handles
 // without pathname re-open or sibling discovery.

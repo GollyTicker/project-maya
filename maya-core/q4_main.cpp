@@ -323,7 +323,7 @@ struct args {
     size_t                   kv_warm_cache_bytes = 0;
     std::string              quant_opt;
     std::string              vision_opt;
-    std::string              engram_table_opt;
+    std::vector<std::string> engram_tables;
     std::string              mtp_mode_opt;
     std::string              config_opt;
     std::vector<std::string> glm_only;  // GLM's flags the Models page may write (PROTOCOL.md 1.1): ignored
@@ -1151,11 +1151,23 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return "--kv-warm-cache-mib needs a nonnegative MiB integer";
             }
             a.kv_warm_cache_bytes = static_cast<size_t>(n) << 20;
-        } else if (f == "--quant" || f == "--vision" || f == "--engram-table" ||
+        } else if (f == "--engram-table") {
+            bool any = false;
+            std::stringstream ss(v);
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                if (item.empty()) continue;
+                a.engram_tables.push_back(item);
+                any = true;
+            }
+            if (!any) {
+                return "--engram-table needs a file (an Engram lookup table GGUF on its own: "
+                       "blk.<L>.engram_embd.weight, the model's Engram shard may then be absent)";
+            }
+        } else if (f == "--quant" || f == "--vision" ||
                    f == "--mtp-mode" || f == "--config") {
             if (f == "--quant") a.quant_opt = v;
             else if (f == "--vision") a.vision_opt = v;
-            else if (f == "--engram-table") a.engram_table_opt = v;
             else if (f == "--mtp-mode") {
                 a.mtp_mode_opt = v;
                 if (v == "off" || v == "0" || v == "none") a.drafting = "off";
@@ -1854,6 +1866,9 @@ maya::exec::CalibrationKeyInputs build_resolved_calibration_inputs(
         if (!a.ple.empty()) cki.sidecar_paths.push_back(a.ple);
         if (!a.mtp.empty()) cki.sidecar_paths.push_back(a.mtp);
         if (!a.mmproj.empty()) cki.sidecar_paths.push_back(a.mmproj);
+        for (const auto & engram_table : a.engram_tables) {
+            cki.sidecar_paths.push_back(engram_table);
+        }
     }
     // P1-04: Always include explicit draft assets even if absent from verified_shards!
     if (!verified_has_drafter) {
@@ -2145,7 +2160,7 @@ int run(int argc, char ** argv) {
         try {
             // P0-02: Validate model identity and tensor map BEFORE discovering/probing packs,
             // and exit non-zero on rejected identity or failed tensor map.
-            auto rep = maya::exec::inspect_model(target, a.ple, {"cpu"});
+            auto rep = maya::exec::inspect_model(target, a.ple, {"cpu"}, "", a.engram_tables);
             const bool accepted = rep.module.matched && rep.module.in_scope && rep.tensor_map.ok;
             if (accepted) {
                 const auto packs = maya::loader::discover_packs({}, a.allow_pack_v1);
@@ -2238,7 +2253,7 @@ int run(int argc, char ** argv) {
             // P0-02: Whenever a model path is supplied to --plan, inspect and cross-check it
             // against any explicit plan ID BEFORE discovering or probing backend packs!
             if (!a.model.empty()) {
-                const auto rep = maya::exec::inspect_model(a.model, a.ple, {"cpu"});
+                const auto rep = maya::exec::inspect_model(a.model, a.ple, {"cpu"}, "", a.engram_tables);
                 if (!rep.module.matched || !rep.module.in_scope || !rep.tensor_map.ok) {
                     const std::string err = !rep.tensor_map.error.empty()
                                                 ? rep.tensor_map.error
@@ -2634,7 +2649,7 @@ int run(int argc, char ** argv) {
             verified_shards = std::make_shared<q4::check::verified_shard_set>(
                 q4::check::verify_local_container_files(
                     a.model, a.ple, a.mtp, a.mmproj, ext_drafter_path,
-                    "", "local-unapproved", /*compute_hash=*/false));
+                    "", "local-unapproved", /*compute_hash=*/false, a.engram_tables));
             if (!verified_shards->ok) {
                 return fail(a.model + ": " + verified_shards->error, 2);
             }
@@ -2645,7 +2660,7 @@ int run(int argc, char ** argv) {
             verified_shards = std::make_shared<q4::check::verified_shard_set>(
                 q4::check::verify_local_model_files(
                     a.model, {}, a.ple, a.mtp, a.mmproj, "", "local-unapproved",
-                    ext_drafter_path, /*auto_pair_companions=*/true, /*compute_hash=*/false));
+                    ext_drafter_path, /*auto_pair_companions=*/true, /*compute_hash=*/false, a.engram_tables));
             if (!verified_shards->ok) {
                 return fail(a.model + ": " + verified_shards->error, 2);
             }
@@ -3066,6 +3081,7 @@ int run(int argc, char ** argv) {
             // Wire --prefix-sharing and --kv-cold-dir (with env fallbacks MAYA_PREFIX_SHARING / MAYA_KV_COLD_DIR).
             mopt.prefix_sharing      = a.prefix_sharing.resolve(std::getenv("MAYA_PREFIX_SHARING"));
             mopt.engram_ram          = a.engram_ram;
+            mopt.engram_tables       = a.engram_tables;  // joined at open; may stand in for one absent numbered part
             mopt.prefix_block_tokens = a.prefix_block_tokens;
             mopt.kv_cold_dir         = a.kv_cold_dir;
             if (mopt.kv_cold_dir.empty()) {

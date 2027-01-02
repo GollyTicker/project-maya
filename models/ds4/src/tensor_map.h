@@ -6,6 +6,7 @@
 #include "blocks.h"
 #include "core_blocks.h"
 #include "drafter.h"
+#include "ds4_engram_meta.h"
 #include "gguf_view.h"
 #include "kv_cache.h"
 #include "model_recipe.h"
@@ -16,6 +17,7 @@
 #include "include/maya/blocks.h"
 #include "include/maya/core_blocks.h"
 #include "include/maya/drafter.h"
+#include "include/maya/ds4_engram_meta.h"
 #include "include/maya/gguf_view.h"
 #include "include/maya/kv_cache.h"
 #include "include/maya/model_recipe.h"
@@ -264,13 +266,7 @@ inline real_config parse_real_metadata(const maya_gguf_view & g) {
     cfg.hc_mult = read_u32_or(g, p + "hyper_connection.count", 4, false);
     cfg.hc_sinkhorn_iters = read_u32_or(g, p + "hyper_connection.sinkhorn_iterations", 20, false);
     cfg.hc_eps = read_f32_or(g, p + "hyper_connection.epsilon", 1e-6f);
-    cfg.engram_max_ngram = read_u32_or(g, p + "engram.max_ngram_size", 0, false);
-    if (cfg.engram_max_ngram == 0) cfg.engram_max_ngram = read_u32_or(g, p + "ple.ngram_size", 4, false);
-    cfg.engram_heads = read_u32_or(g, p + "engram.head_count", 0, false);
-    if (cfg.engram_heads == 0) cfg.engram_heads = read_u32_or(g, p + "ple.heads_per_ngram", 8, false);
-    cfg.engram_head_dim = read_u32_or(g, p + "engram.head_dim", 0, false);
-    if (cfg.engram_head_dim == 0) cfg.engram_head_dim = read_u32_or(g, p + "embedding_length_per_layer_input", 0, false);
-    if (cfg.engram_head_dim == 0) cfg.engram_head_dim = read_u32_or(g, p + "ple.head_dim", 0, false);
+    read_engram_metadata(gguf_view_reader{g}, p, cfg);
     cfg.engram_pad_token_id = read_u32_or(g, p + "engram.pad_token_id", UINT32_MAX, false);
     if (cfg.engram_pad_token_id == UINT32_MAX) cfg.engram_pad_token_id = read_u32_or(g, p + "ple.pad_token_id", 2, false);
     cfg.rms_eps = read_f32_or(g, p + "attention.layer_norm_rms_epsilon", 1e-20f);
@@ -283,13 +279,6 @@ inline real_config parse_real_metadata(const maya_gguf_view & g) {
     cfg.expert_weights_scale = read_f32_or(g, p + "expert_weights_scale", 1.5f);
 
     cfg.compress_ratios = read_u32_list(g, p + "attention.compress_ratios");
-    cfg.engram_layers = read_u32_list(g, p + "engram.layers");
-    const std::vector<uint32_t> ple_layers = read_u32_list(g, p + "ple.layers");
-    if (cfg.engram_layers.empty()) {
-        cfg.engram_layers = ple_layers;
-    } else if (!ple_layers.empty() && cfg.engram_layers != ple_layers) {
-        throw std::runtime_error("deepseek41: conflicting deepseek41.engram.layers and deepseek41.ple.layers");
-    }
     cfg.kv_source_layers = read_u32_list(g, p + "attention.kv_source_layers");
     cfg.indexer_source_layers = read_u32_list(g, p + "attention.indexer.source_layers");
 

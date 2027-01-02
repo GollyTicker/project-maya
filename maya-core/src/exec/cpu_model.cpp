@@ -6,6 +6,7 @@
 #include "cpu/q4_cpu_hybrid_sprint.h"
 #include "include/maya/blocks.h"
 #include "include/maya/core_blocks.h"
+#include "include/maya/ds4_engram_meta.h"
 #include "include/maya/kv_cache.h"
 #include "include/maya/model_recipe.h"
 #include "include/maya/ops.h"
@@ -8805,16 +8806,14 @@ void cpu_model::impl::init_ds4_real() {
     if (source.get_u32(p + "hyper_connection.count", u)) ds4_cfg_.hc_mult = u;
     if (source.get_u32(p + "hyper_connection.sinkhorn_iterations", u)) ds4_cfg_.hc_sinkhorn_iters = u;
     if (source.get_f32(p + "hyper_connection.epsilon", f)) ds4_cfg_.hc_eps = f;
-    if (source.get_u32(p + "engram.max_ngram_size", u)) ds4_cfg_.engram_max_ngram = u;
-    else if (source.get_u32(p + "ple.ngram_size", u)) ds4_cfg_.engram_max_ngram = u;
-    if (source.get_u32(p + "engram.head_count", u)) ds4_cfg_.engram_heads = u;
-    else if (source.get_u32(p + "ple.heads_per_ngram", u)) ds4_cfg_.engram_heads = u;
-    if (source.get_u32(p + "engram.head_dim", u)) ds4_cfg_.engram_head_dim = u;
-    else if (source.get_u32(p + "embedding_length_per_layer_input", u)) ds4_cfg_.engram_head_dim = u;
-    else if (source.get_u32(p + "ple.head_dim", u)) ds4_cfg_.engram_head_dim = u;
-    else if (const gguf_tensor * pte = source.file().tensor("per_layer_token_embd.weight");
-             pte && pte->n_dims == 2 && pte->ne[0] > 0) {
-        ds4_cfg_.engram_head_dim = static_cast<uint32_t>(pte->ne[0]);
+    maya::ds4::read_engram_metadata(source, p, ds4_cfg_);
+    if (!source.get_u32(p + "engram.head_dim", u) && !source.get_u32(p + "embedding_length_per_layer_input", u) &&
+        !source.get_u32(p + "ple.head_dim", u)) {
+        // Unsloth carries the PLE width only on the shared tensor: fall back to its row length.
+        if (const gguf_tensor * pte = source.file().tensor("per_layer_token_embd.weight");
+            pte && pte->n_dims == 2 && pte->ne[0] > 0) {
+            ds4_cfg_.engram_head_dim = static_cast<uint32_t>(pte->ne[0]);
+        }
     }
     if (source.get_u32(p + "engram.pad_token_id", u)) ds4_cfg_.engram_pad_token_id = u;
     else if (source.get_u32(p + "ple.pad_token_id", u)) ds4_cfg_.engram_pad_token_id = u;
@@ -8841,10 +8840,6 @@ void cpu_model::impl::init_ds4_real() {
         }
     };
     read_u32_vec(p + "attention.compress_ratios", ds4_cfg_.compress_ratios);
-    read_u32_vec(p + "engram.layers", ds4_cfg_.engram_layers);
-    if (ds4_cfg_.engram_layers.empty()) {
-        read_u32_vec(p + "ple.layers", ds4_cfg_.engram_layers);
-    }
     read_u32_vec(p + "attention.kv_source_layers", ds4_cfg_.kv_source_layers);
     read_u32_vec(p + "attention.indexer.source_layers", ds4_cfg_.indexer_source_layers);
     ds4_read_i32_kv_cpu(source.file(), p + "engram.token_map", ds4_cfg_.engram_token_map);

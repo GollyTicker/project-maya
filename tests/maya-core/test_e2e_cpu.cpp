@@ -687,6 +687,125 @@ void check_recipe_errors(const ModelSpec & spec, const maya::loader::Registry & 
     }
 }
 
+std::vector<uint8_t> read_file(const std::string & path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot read fixture " + path);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+// The bytes of one tensor of a written fixture, taken from the file at the offset its header declares.
+std::vector<uint8_t> file_tensor_bytes(const std::string & path, const q4::gguf_tensor & t) {
+    const std::vector<uint8_t> all = read_file(path);
+    require(t.file_offset + t.nbytes <= all.size(), "tensor data inside the fixture: " + t.name);
+    return std::vector<uint8_t>(all.begin() + static_cast<std::ptrdiff_t>(t.file_offset),
+                                all.begin() + static_cast<std::ptrdiff_t>(t.file_offset + t.nbytes));
+}
+
+std::string join_shape(const std::vector<int64_t> & ne) {
+    std::string s = "[";
+    for (size_t i = 0; i < ne.size(); ++i) {
+        if (i != 0) s += ",";
+        s += std::to_string(ne[i]);
+    }
+    return s + "]";
+}
+
+// Exports carry a 2-D weight as [out, in, 1, 1] or [1, 1, out, in] and a 3-D one as [out, in, n, 1]. The binder
+// folds those singleton axes, so they bind, while the file keeps its rank and its bytes; a rank-4 shape with a
+// real third axis is still refused. Both trailing and leading singletons are covered: trailing singletons
+// already bound before the folding, so [1, 1, out, in] is the arm that would fail without it.
+void check_singleton_folding(const ModelSpec & spec, const maya::loader::Registry & registry, const TempDir & dir) {
+    const std::vector<TensorDef> base = qwen4_tensors();
+    const TensorDef * flat2d = nullptr;
+    const TensorDef * tensor3d = nullptr;
+    for (const TensorDef & t : base) {
+        if (t.name == "blk.1.attn_output.weight") flat2d = &t;
+        if (t.name == "blk.0.ffn_gate_exps.weight") tensor3d = &t;
+    }
+    require(flat2d != nullptr && tensor3d != nullptr, "folding fixtures present");
+    const int64_t out = flat2d->ne[0];
+    const int64_t in = flat2d->ne[1];
+
+    struct Folded {
+        Loaded lm;
+        std::string path;
+    };
+
+    auto bind_with = [&](const std::string & what, const std::string & name,
+                         const std::vector<int64_t> & ne) -> Folded {
+        std::vector<TensorDef> ts;
+        for (const TensorDef & t : base) ts.push_back(t.name == name ? make_tensor(name, ne) : t);
+        KvWriter kv;
+        add_qwen4_meta(kv);
+        const std::string path = dir.file(unique_name("qwen4moe"));
+        write_file(path, make_gguf(kv, ts));
+        Folded f{load_model(registry, path, /*bind=*/false), path};
+        if (f.lm.binder->bind(f.lm.module, f.lm.instance.get(), f.lm.geom) != 0) {
+            throw std::runtime_error(what + ": bind failed: " + f.lm.binder->error());
+        }
+        return f;
+    };
+
+    Folded plain = bind_with("2-D", flat2d->name, flat2d->ne);
+    const q4::gguf_tensor & plain_t = *plain.lm.source->file().tensor(flat2d->name);
+    require(plain_t.n_dims == 2, "2-D reference arm");
+    const std::vector<uint8_t> plain_bytes = file_tensor_bytes(plain.path, plain_t);
+
+    const std::vector<std::pair<std::string, std::vector<int64_t>>> arms = {
+        {"plain", flat2d->ne},
+        {"trailing", {out, in, 1, 1}},
+        {"leading", {1, 1, out, in}},
+    };
+    for (const auto & arm : arms) {
+        const std::string tag = "singleton " + arm.first + " [" + join_shape(arm.second) + "]";
+        Folded f = bind_with(tag, flat2d->name, arm.second);
+        const q4::gguf_tensor & t = *f.lm.source->file().tensor(flat2d->name);
+        const std::vector<uint8_t> on_disk = file_tensor_bytes(f.path, t);
+        require(t.nelements() == out * in, tag + ": element count");
+        require(t.nbytes == plain_t.nbytes, tag + ": byte count matches the 2-D tensor");
+        require(t.offset == plain_t.offset, tag + ": offset in the part unchanged");
+        require(t.file_offset == plain_t.file_offset, tag + ": data offset in the file unchanged");
+        require(on_disk.size() == t.nbytes, tag + ": the data lies inside the file");
+        require(std::memcmp(on_disk.data(), t.data, t.nbytes) == 0,
+                tag + ": the bound bytes are the file's own at file_offset");
+        if (arm.first != "leading") {
+            require(on_disk == plain_bytes, tag + ": the bytes are the 2-D tensor's");
+        }
+        if (arm.first == "plain") continue;
+        require(t.n_dims == 4, tag + ": the file keeps its rank");
+        require(t.ne[0] == arm.second[0] && t.ne[1] == arm.second[1] && t.ne[2] == arm.second[2] &&
+                    t.ne[3] == arm.second[3],
+                tag + ": shape as written");
+    }
+
+    {
+        std::vector<int64_t> ne = tensor3d->ne;
+        ne.push_back(1);
+        Folded f = bind_with("rank-4 3-D", tensor3d->name, ne);
+        const q4::gguf_tensor & t = *f.lm.source->file().tensor(tensor3d->name);
+        require(t.n_dims == 4, "rank-4 3-D: the file keeps its rank");
+        require(t.ne[2] == tensor3d->ne[2], "rank-4 3-D: the third axis survives the fold");
+    }
+
+    {
+        std::vector<int64_t> ne = flat2d->ne;
+        ne.push_back(3);
+        ne.push_back(1);
+        KvWriter kv;
+        add_qwen4_meta(kv);
+        std::vector<TensorDef> ts;
+        for (const TensorDef & t : base) {
+            ts.push_back(t.name == flat2d->name ? make_tensor(flat2d->name, ne) : t);
+        }
+        const std::string path = dir.file(unique_name("qwen4moe"));
+        write_file(path, make_gguf(kv, ts));
+        Loaded lm = load_model(registry, path, /*bind=*/false);
+        require(lm.binder->bind(lm.module, lm.instance.get(), lm.geom) == -1, "rank-4 with a real third axis refused");
+        const std::string err = lm.binder->error();
+        require(contains(err, "tensor " + flat2d->name + " has shape"), "rank-4 3-axis shape message: " + err);
+    }
+}
+
 void check_qwen4_errors(const ModelSpec & spec, const maya::loader::Registry & registry, const TempDir & dir) {
     const std::vector<TensorDef> base = qwen4_tensors();
     const std::string missing_name = "blk.0.ffn_gate_inp.weight";
@@ -766,8 +885,12 @@ int main() {
             write_file(path, make_gguf(kv, tensors));
             const auto & reg = spec.qwen4 ? prod_registry : fixture_reg;
             check_forward(spec, reg, path);
-            if (spec.qwen4) check_qwen4_errors(spec, reg, dir);
-            else check_recipe_errors(spec, reg, dir);
+            if (spec.qwen4) {
+                check_qwen4_errors(spec, reg, dir);
+                check_singleton_folding(spec, reg, dir);
+            } else {
+                check_recipe_errors(spec, reg, dir);
+            }
             std::cout << "PASS " << spec.id << "\n";
         }
         std::cout << "E2E CPU checks passed\n";
